@@ -32,8 +32,12 @@ import xml.etree.ElementTree as ET
 # to charge ленты a different multiplier (needs a name column + lenta_match).
 # Markups come from docs/pricing_rules.md «Действующие правила» (authoritative).
 # ---------------------------------------------------------------------------
+# "manufacturers": the exact oc_manufacturer.name(s) for this supplier's brand. The job
+# ONLY updates products of these manufacturers — site skus are NOT unique across brands,
+# so matching on sku alone would mis-price other brands. Confirm against the site list.
 SUPPLIERS = {
     "ledcrystal": {
+        "manufacturers":   ("Led-Crystal",),
         "article_headers": ("Артикул", "Код", "Артикул товара", "Код товара"),
         "price_headers":   ("Цена", "Цена, руб.", "Цена розничная", "РРЦ", "Розница"),
         "name_headers":    ("Наименование", "Название", "Номенклатура", "Товар"),
@@ -41,12 +45,15 @@ SUPPLIERS = {
         "lenta_match":     "лент",   # substring (lowercased) in the name column => ленты
     },
     "salux": {
+        "manufacturers":   ("Salux",),
         "article_headers": ("Артикул", "Код", "Артикул товара"),
         "price_headers":   ("Дистрибьютор", "Цена дистрибьютор", "Цена, руб.", "Цена"),
         "name_headers":    ("Наименование", "Название", "Номенклатура"),
         "markup":          {"default": 1.6},
     },
     "viasvet": {
+        # Two variants exist on the site (Виа Свет / ВиаСвет); confirm with Анна which is live.
+        "manufacturers":   ("Виа Свет", "ВиаСвет"),
         "article_headers": ("Артикул", "Код", "Артикул товара"),
         "price_headers":   ("РРЦ", "Розница", "Цена, руб.", "Цена"),
         "name_headers":    ("Наименование", "Название", "Номенклатура"),
@@ -165,6 +172,19 @@ def run_sql(host, user, pw, dbn, sql_text):
         os.remove(cnf)
 
 
+def mfr_ids(host, user, pw, dbn, names):
+    inl = ",".join("'" + n.replace("'", "''") + "'" for n in names)
+    out = run_sql(host, user, pw, dbn, "SELECT manufacturer_id, name FROM oc_manufacturer WHERE name IN (%s);" % inl)
+    ids, found = [], set()
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[0] != "manufacturer_id": ids.append(parts[0]); found.add(parts[1])
+    missing = [n for n in names if n not in found]
+    if missing: sys.stderr.write("WARNING: manufacturers not found on site: %s\n" % missing)
+    if not ids: sys.stderr.write("no manufacturer ids resolved for %s\n" % (names,)); sys.exit(1)
+    return ids
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     dry = "--dry-run" in sys.argv
@@ -178,8 +198,12 @@ def main():
     items = read_items(cfg, inbox)
     if not items: sys.stderr.write("no %s items parsed\n" % supplier); sys.exit(1)
     host, user, pw, dbn = db_creds()
+    ids = mfr_ids(host, user, pw, dbn, cfg["manufacturers"])
+    in_mid = ",".join(ids)
     in_sql = ",".join("'" + s.replace("'", "''") + "'" for s in items.keys())
-    out = run_sql(host, user, pw, dbn, "SELECT product_id, sku, price FROM oc_product WHERE sku IN (%s);" % in_sql)
+    # Scope to this supplier's brand(s) only; match on sku within that brand.
+    out = run_sql(host, user, pw, dbn, "SELECT product_id, sku, price FROM oc_product "
+                  "WHERE manufacturer_id IN (%s) AND sku IN (%s);" % (in_mid, in_sql))
     apply_rows, held = [], []
     for line in out.splitlines():
         parts = line.split("\t")

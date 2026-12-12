@@ -30,6 +30,9 @@ LOG       = os.environ.get("ARLIGHT_LOG", os.path.join(HERE, "price_arlight.log"
 REVIEW    = os.environ.get("ARLIGHT_REVIEW", os.path.join(HERE, "price_arlight_review.csv"))
 MYSQL     = os.environ.get("MYSQL_BIN", "mysql")
 MAX_RATIO = 2.0
+# Only ever touch Arlight-brand products — site skus are NOT unique across brands, so
+# matching on sku alone would mis-price other manufacturers that share a code.
+MANUFACTURERS = ("Arlight",)
 ARTICLE_HEADERS = ("Артикул",)
 PRICE_HEADERS   = ("Цена (руб.)", "Цена, руб.", "Цена, руб", "Цена руб.", "Цена")
 DRY = "--dry-run" in sys.argv
@@ -126,12 +129,29 @@ def run_sql(host, user, pw, dbn, sql_text):
         os.remove(cnf)
 
 
+def mfr_ids(host, user, pw, dbn, names):
+    inl = ",".join("'" + n.replace("'", "''") + "'" for n in names)
+    out = run_sql(host, user, pw, dbn, "SELECT manufacturer_id, name FROM oc_manufacturer WHERE name IN (%s);" % inl)
+    ids, found = [], set()
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[0] != "manufacturer_id": ids.append(parts[0]); found.add(parts[1])
+    missing = [n for n in names if n not in found]
+    if missing: sys.stderr.write("WARNING: manufacturers not found on site: %s\n" % missing)
+    if not ids: sys.stderr.write("no manufacturer ids resolved for %s\n" % (names,)); sys.exit(1)
+    return ids
+
+
 def main():
     items = read_items()
     if not items: sys.stderr.write("no Arlight items parsed\n"); sys.exit(1)
     host, user, pw, dbn = db_creds()
+    ids = mfr_ids(host, user, pw, dbn, MANUFACTURERS)
+    in_mid = ",".join(ids)
     in_sql = ",".join("'" + s.replace("'", "''") + "'" for s in items.keys())
-    out = run_sql(host, user, pw, dbn, "SELECT product_id, sku, price FROM oc_product WHERE sku IN (%s);" % in_sql)
+    # Scope to Arlight-brand products only; match on sku within that brand.
+    out = run_sql(host, user, pw, dbn, "SELECT product_id, sku, price FROM oc_product "
+                  "WHERE manufacturer_id IN (%s) AND sku IN (%s);" % (in_mid, in_sql))
     apply_rows, held = [], []
     for line in out.splitlines():
         parts = line.split("\t")

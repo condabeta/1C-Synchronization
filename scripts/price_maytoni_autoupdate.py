@@ -37,9 +37,18 @@ MAX_RATIO = 2.0
 # and the site carries the per-metre price (reel ÷ reel-length, per Анна 25.09). That
 # division needs the reel length and is handled separately — auto-updating ленты from
 # the reel price would push a ~50x wrong value. Re-add only with correct metre logic.
-FILES = ["РРЦ_Freya_2026 NEW.xlsx", "РРЦ_Lighting_control_2026 NEW.xlsx",
-         "РРЦ_Maytoni_2026 NEW.xlsx", "РРЦ_Outdoor_2026 NEW.xlsx", "РРЦ_Technical_2026 NEW.xlsx",
-         "РРЦ_Voltega_2026 NEW.xlsx"]
+# filename -> the exact oc_manufacturer.name of that file's brand. Each file's prices
+# may ONLY touch products of its own manufacturer — site skus are NOT unique across
+# brands (e.g. Voltega "7771" also exists for Mantra/Nowodvorski), so matching on sku
+# alone silently mis-prices other brands. Match is on (manufacturer_id, sku).
+FILES = {
+    "РРЦ_Freya_2026 NEW.xlsx":            "Freya",
+    "РРЦ_Lighting_control_2026 NEW.xlsx": "Lighting control",
+    "РРЦ_Maytoni_2026 NEW.xlsx":          "Maytoni",
+    "РРЦ_Outdoor_2026 NEW.xlsx":          "Outdoor",
+    "РРЦ_Technical_2026 NEW.xlsx":        "Technical",
+    "РРЦ_Voltega_2026 NEW.xlsx":          "Voltega",
+}
 PRICE_HEADERS = ("РРЦ, руб.", "РРЦ, шт", "РРЦ", "РРЦ, м")
 DRY = "--dry-run" in sys.argv
 
@@ -86,30 +95,45 @@ def read_xlsx_rows(path):
 
 
 def pull_items():
+    """Return {(manufacturer_name, sku): rounded_price}. Keyed by brand so each price
+    can only ever be matched to a product of that same brand."""
     os.makedirs(WORK, exist_ok=True)
     items = {}
-    for fn in FILES:
+    for fn, mfr in FILES.items():
         dst = os.path.join(WORK, fn)
         if not ("--no-fetch" in sys.argv and os.path.exists(dst)):
             with urllib.request.urlopen(BASE + urllib.parse.quote(fn), context=_SSL, timeout=180) as resp:
                 open(dst, "wb").write(resp.read())
-        brand = fn.split("_")[1]
-        pref = ("РРЦ, м", "РРЦ, шт", "РРЦ", "РРЦ, руб.") if brand == "Ledstrip" else PRICE_HEADERS
         rows = read_xlsx_rows(dst)
         hidx = acol = pcol = None
         for i, r in enumerate(rows):
             vals = {clean(v): j for j, v in enumerate(r) if clean(v)}
             if "Артикул" in vals:
                 hidx, acol = i, vals["Артикул"]
-                for ph in pref:
+                for ph in PRICE_HEADERS:
                     if ph in vals: pcol = vals[ph]; break
                 break
-        if hidx is None or pcol is None: continue
+        if hidx is None or pcol is None:
+            sys.stderr.write("no Артикул/РРЦ header in %s\n" % fn); continue
         for r in rows[hidx + 1:]:
             art = clean(r[acol]) if acol < len(r) else ""
             p = num(r[pcol]) if pcol < len(r) else None
-            if art and p: items[art] = round(p)
+            if art and p: items[(mfr, art)] = round(p)
     return items
+
+
+def mfr_name_to_id(host, user, pw, dbn, names):
+    """Resolve exact manufacturer names to ids; warn on any not found."""
+    inl = ",".join("'" + n.replace("'", "''") + "'" for n in names)
+    out = run_sql(host, user, pw, dbn, "SELECT manufacturer_id, name FROM oc_manufacturer WHERE name IN (%s);" % inl)
+    m = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[0] != "manufacturer_id": m[parts[1]] = parts[0]
+    missing = [n for n in names if n not in m]
+    if missing: sys.stderr.write("WARNING: manufacturers not found on site: %s\n" % missing)
+    if not m: sys.stderr.write("no manufacturer ids resolved\n"); sys.exit(1)
+    return m
 
 
 def db_creds():
@@ -138,21 +162,33 @@ def run_sql(host, user, pw, dbn, sql_text):
 
 
 def main():
-    items = pull_items()
+    items = pull_items()  # {(mfr_name, sku): price}
     if not items: sys.stderr.write("no Maytoni items parsed\n"); sys.exit(1)
     host, user, pw, dbn = db_creds()
-    # current prices for the feed skus
-    sku_list = list(items.keys())
-    in_sql = ",".join("'" + s.replace("'", "''") + "'" for s in sku_list)
+    # Resolve the feed's brands to manufacturer ids, and re-key items by (mid, sku).
+    name2id = mfr_name_to_id(host, user, pw, dbn, sorted(set(FILES.values())))
+    items_by_mid = {}
+    for (mname, sku), price in items.items():
+        mid = name2id.get(mname)
+        if mid: items_by_mid[(mid, sku)] = price
+    if not items_by_mid: sys.stderr.write("no items matched a known manufacturer id\n"); sys.exit(1)
+    mids = sorted(set(mid for mid, _ in items_by_mid))
+    skus = sorted(set(sku for _, sku in items_by_mid))
+    in_mid = ",".join(mids)
+    in_sku = ",".join("'" + s.replace("'", "''") + "'" for s in skus)
+    # Scope the SELECT to the feed's own brands AND skus; match on (manufacturer_id, sku)
+    # so a price only ever lands on a product of the same brand.
     out = run_sql(host, user, pw, dbn,
-                  "SELECT product_id, sku, price FROM oc_product WHERE sku IN (%s);" % in_sql)
+                  "SELECT product_id, manufacturer_id, sku, price FROM oc_product "
+                  "WHERE manufacturer_id IN (%s) AND sku IN (%s);" % (in_mid, in_sku))
     apply_rows, held = [], []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) != 3 or parts[0] == "product_id": continue
-        pid, sku, price = parts
-        if sku not in items: continue
-        new = items[sku]; cur_r = round(float(price))
+        if len(parts) != 4 or parts[0] == "product_id": continue
+        pid, mid, sku, price = parts
+        new = items_by_mid.get((mid, sku))
+        if new is None: continue
+        cur_r = round(float(price))
         if cur_r == new: continue
         if cur_r == 0 or max(cur_r, new) / max(1, min(cur_r, new)) <= MAX_RATIO:
             apply_rows.append((pid, new))
