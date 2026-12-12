@@ -33,6 +33,7 @@ LOG       = os.environ.get("MAYTONI_LOG", os.path.join(HERE, "price_maytoni.log"
 REVIEW    = os.environ.get("MAYTONI_REVIEW", os.path.join(HERE, "price_maytoni_review.csv"))
 MYSQL     = os.environ.get("MYSQL_BIN", "mysql")
 MAX_RATIO = 2.0
+DL_DEADLINE = int(os.environ.get("DL_DEADLINE", "150"))  # hard per-file download cap (s)
 # Ledstrip is EXCLUDED on purpose: its file gives only the reel price («РРЦ, шт»),
 # and the site carries the per-metre price (reel ÷ reel-length, per Анна 25.09). That
 # division needs the reel length and is handled separately — auto-updating ленты from
@@ -102,9 +103,32 @@ def pull_items():
     for fn, mfr in FILES.items():
         dst = os.path.join(WORK, fn)
         if not ("--no-fetch" in sys.argv and os.path.exists(dst)):
-            with urllib.request.urlopen(BASE + urllib.parse.quote(fn), context=_SSL, timeout=180) as resp:
-                open(dst, "wb").write(resp.read())
-        rows = read_xlsx_rows(dst)
+            # Download to a temp file in chunks with a hard wall-clock DEADLINE, validate
+            # it's a real zip, then atomically replace the cache. A slow "trickle" that
+            # never idle-times-out can otherwise hang the whole run forever, so the
+            # deadline guarantees the job always finishes; a failed brand is skipped and
+            # the others still update. A good cached copy is never clobbered by a bad fetch.
+            tmp = dst + ".part"
+            try:
+                start = datetime.datetime.now()
+                with urllib.request.urlopen(BASE + urllib.parse.quote(fn), context=_SSL, timeout=60) as resp, open(tmp, "wb") as out_f:
+                    while True:
+                        if (datetime.datetime.now() - start).total_seconds() > DL_DEADLINE:
+                            raise TimeoutError("download exceeded %ds" % DL_DEADLINE)
+                        chunk = resp.read(65536)
+                        if not chunk: break
+                        out_f.write(chunk)
+                zipfile.ZipFile(tmp).close()
+                os.replace(tmp, dst)
+            except Exception as e:
+                sys.stderr.write("fetch failed for %s: %s\n" % (fn, e))
+                try: os.remove(tmp)
+                except Exception: pass
+                if not (os.path.exists(dst) and os.path.getsize(dst) > 0): continue
+        try:
+            rows = read_xlsx_rows(dst)
+        except Exception as e:
+            sys.stderr.write("read failed for %s: %s\n" % (fn, e)); continue
         hidx = acol = pcol = None
         for i, r in enumerate(rows):
             vals = {clean(v): j for j, v in enumerate(r) if clean(v)}
