@@ -88,34 +88,55 @@ def read_feed(path):
         need = ("article", "name", "category_id", "stock_status_id", "price", "quantity")
         if any(k not in idx for k in need):
             sys.stderr.write("feed is missing columns; header=%r\n" % header); sys.exit(1)
+        has_mid = "manufacturer_id" in idx
         rows = []
         for line in fh:
             line = line.rstrip("\n")
             if not line:
                 continue
             f = line.split("\t")
-            rows.append({k: f[idx[k]] for k in need})
+            row = {k: f[idx[k]] for k in need}
+            row["manufacturer_id"] = f[idx["manufacturer_id"]] if has_mid else None
+            rows.append(row)
     return rows
 
 
 def main():
     args = parse_args()
     creds = db_creds()
-    mid_out = run_sql(creds, "SELECT manufacturer_id FROM oc_manufacturer WHERE name=%s LIMIT 1;"
-                      % sql_str(args.manufacturer))
-    mid = (mid_out.strip().splitlines() or [""])[0].strip()
-    if not mid.isdigit():
-        sys.stderr.write("manufacturer %r not found on the site\n" % args.manufacturer); sys.exit(1)
-
-    existing = set()
-    for line in run_sql(creds, "SELECT sku FROM oc_product WHERE manufacturer_id=%s;" % mid).splitlines():
-        existing.add(norm(line))
-
     feed = read_feed(args.feed)
+
+    # Each feed row may name its own manufacturer_id (multi-brand supplier). Fall
+    # back to --manufacturer for an old feed that has no such column.
+    fallback_mid = ""
+    if any(r["manufacturer_id"] is None for r in feed):
+        out = run_sql(creds, "SELECT manufacturer_id FROM oc_manufacturer WHERE name=%s LIMIT 1;"
+                      % sql_str(args.manufacturer))
+        fallback_mid = (out.strip().splitlines() or [""])[0].strip()
+        if not fallback_mid.isdigit():
+            sys.stderr.write("manufacturer %r not found on the site\n" % args.manufacturer); sys.exit(1)
+    for r in feed:
+        r["mid"] = (r["manufacturer_id"] or fallback_mid).strip()
+    mids = sorted({r["mid"] for r in feed if r["mid"].isdigit()})
+    if not mids:
+        sys.stderr.write("no valid manufacturer_id in feed/args\n"); sys.exit(1)
+
+    # Existing (manufacturer, sku) pairs so a sku is only a duplicate under the
+    # SAME manufacturer (skus are not unique across brands on this site).
+    existing = set()
+    out = run_sql(creds, "SELECT manufacturer_id, sku FROM oc_product WHERE manufacturer_id IN (%s);"
+                  % ",".join(mids))
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) == 2:
+            existing.add((p[0], norm(p[1])))
+
     todo, skip_existing = [], 0
     for r in feed:
+        if not r["mid"].isdigit():
+            continue
         art = r["article"]
-        if norm(art) in existing or norm(_SUFFIX.sub("", art)) in existing:
+        if (r["mid"], norm(art)) in existing or (r["mid"], norm(_SUFFIX.sub("", art))) in existing:
             skip_existing += 1
             continue
         todo.append(r)
@@ -123,10 +144,10 @@ def main():
         todo = todo[: args.limit]
 
     batch = args.batch or "%s_%s" % (args.manufacturer.lower(), datetime.date.today().strftime("%Y%m%d"))
-    print("manufacturer=%s (id %s) | feed=%d | already on site=%d | to create=%d | batch=%s"
-          % (args.manufacturer, mid, len(feed), skip_existing, len(todo), batch))
+    print("feed=%d | manufacturers=%s | already on site=%d | to create=%d | batch=%s"
+          % (len(feed), ",".join(mids), skip_existing, len(todo), batch))
     for r in todo[:8]:
-        print("  + %-10s %s" % (r["article"], r["name"][:60]))
+        print("  + [mfr %s] %-10s %s" % (r["mid"], r["article"], r["name"][:52]))
     if not todo:
         print("nothing to do."); return 0
     if not args.apply:
@@ -143,7 +164,7 @@ def main():
             "length,width,height,length_class_id,subtract,minimum,sort_order,status,viewed,date_added,"
             "date_modified,mfilter_tags,sale_price) VALUES (%s,%s,'','','','','','',%s,%s,%s,1,%s,0,%d,"
             "CURDATE(),0,0,0,0,0,0,1,0,1000,%d,0,NOW(),NOW(),'',0);" % (
-                name, sql_str(r["article"]), r["quantity"], r["stock_status_id"], mid,
+                name, sql_str(r["article"]), r["quantity"], r["stock_status_id"], r["mid"],
                 r["price"], TAX_CLASS_ID, DRAFT_STATUS))
         out.append("SET @pid := LAST_INSERT_ID();")
         out.append("INSERT INTO oc_product_description (product_id,language_id,name,description,"

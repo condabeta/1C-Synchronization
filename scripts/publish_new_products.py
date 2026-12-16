@@ -66,17 +66,30 @@ STOCK_IN = 7             # В наличие
 STOCK_PREORDER = 8      # Под заказ (no stock tracked / zero stock)
 DRAFT_STATUS = 0        # hidden until a manager publishes
 
-SUPPLIER_MANUFACTURER = {
-    # staging supplier code -> live oc_manufacturer.name (brand on the site)
-    "arlight": "Arlight",
-    "maytoni": "Maytoni",
-    "jazzway": "Jazzway",
+# How each supplier's products map to a live oc_manufacturer. A product carries a
+# brand; the site stores it under a manufacturer. For a single-manufacturer supplier
+# the two differ (Arlight sells ANR/Ardecoled all under "Arlight"), so "fixed" pins
+# one manufacturer for every product. A multi-brand supplier like Maytoni spans
+# several site manufacturers (Technical, Voltega, Freya, ...), so there the product's
+# own brand IS the manufacturer name - "fixed" is None and `aliases` only patches
+# any brand whose spelling differs from the site's.
+SUPPLIER_CONFIG = {
+    "arlight": {"fixed": "Arlight"},
+    "maytoni": {"fixed": None, "aliases": {}},   # by brand; staging brand == site name
+    "jazzway": {"fixed": "Jazzway"},
 }
+
+
+def manufacturer_name(supplier: str, brand: str) -> str:
+    cfg = SUPPLIER_CONFIG[supplier]
+    if cfg.get("fixed"):
+        return cfg["fixed"]
+    return cfg.get("aliases", {}).get(brand, brand or "")
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Create NEW supplier products as site drafts (status=0)")
-    p.add_argument("--supplier", required=True, choices=sorted(SUPPLIER_MANUFACTURER))
+    p.add_argument("--supplier", required=True, choices=sorted(SUPPLIER_CONFIG))
     p.add_argument("--snapshot", type=Path, required=True, help="Folder holding the four <token>_*.dat files")
     p.add_argument("--token", required=True, help="Export token, e.g. exp_1734300000_12345")
     p.add_argument("--out", type=Path, help="SQL file to write (direct-apply form)")
@@ -125,6 +138,7 @@ class Site:
 
     def __init__(self, snapshot: Path, token: str):
         self.brand_to_mid = {name: mid for mid, name in read_tsv(snapshot / f"{token}_manu.dat", 2)}
+        self.mid_to_brand = {mid: name for name, mid in self.brand_to_mid.items()}
         self.by_sku: dict[str, list[dict]] = defaultdict(list)
         for pid, sku, status, mid, cat in read_tsv(snapshot / f"{token}_prod.dat", 5):
             key = norm(sku)
@@ -178,21 +192,24 @@ def build(args: argparse.Namespace) -> int:
 
     site = Site(args.snapshot, args.token)
     ours = load_ours(args.supplier)
-    brand = SUPPLIER_MANUFACTURER[args.supplier]
-    supplier_mid = site.brand_to_mid.get(brand)
-    if not supplier_mid:
-        print(f"ERROR: manufacturer {brand!r} not found on the site", file=sys.stderr)
-        return 1
     print(f"Supplier {args.supplier}: {len(ours):,} staging products; "
-          f"manufacturer_id={supplier_mid}; site index {len(site.by_sku):,} skus")
+          f"site index {len(site.by_sku):,} skus")
 
     # Classify + learn the staging-path -> site-category map from existing products.
-    new_rows, existing, non_retail = [], 0, 0
+    # Each product is scoped to its OWN manufacturer (a multi-brand supplier spans
+    # several), resolved from its brand.
+    new_rows, existing, non_retail, skip_mfr = [], 0, 0, 0
     cat_votes: dict[str, Counter] = defaultdict(Counter)
+    used_mids: Counter = Counter()
     for r in ours:
         if not r["article"]:
             continue
-        m = site.match(r["article"], supplier_mid)
+        mid = site.brand_to_mid.get(manufacturer_name(args.supplier, r["brand"] or ""))
+        if not mid:
+            skip_mfr += 1  # brand has no matching site manufacturer
+            continue
+        r["_mid"] = mid
+        m = site.match(r["article"], mid)
         if m is not None:
             existing += 1
             if m["category_id"]:
@@ -201,9 +218,12 @@ def build(args: argparse.Namespace) -> int:
             non_retail += 1  # demo stand / sample / bag - never publish
         else:
             new_rows.append(r)
+            used_mids[mid] += 1
     cat_map = {path: votes.most_common(1)[0][0] for path, votes in cat_votes.items() if votes}
     print(f"  existing on site: {existing:,} | new: {len(new_rows):,} | "
-          f"non-retail skipped: {non_retail:,}")
+          f"non-retail skipped: {non_retail:,} | no-manufacturer skipped: {skip_mfr:,}")
+    print("  manufacturers in 'new': " + ", ".join(
+        "%s=%d" % (site.mid_to_brand.get(mid, mid), n) for mid, n in used_mids.most_common()))
     print(f"  category map learned for {len(cat_map)} staging paths")
 
     # Decide which new ones are publishable (have a price and a mapped category).
@@ -235,7 +255,7 @@ def build(args: argparse.Namespace) -> int:
         print("\n(no --out / --feed-out given: dry-run only)")
         return 0
     if args.out:
-        write_sql(args, emit, brand)
+        write_sql(args, emit)
         print(f"\nSQL written: {args.out}  ({len(emit):,} drafts)")
     if args.feed_out:
         write_feed(args, emit)
@@ -247,30 +267,27 @@ def write_feed(args: argparse.Namespace, emit: list[dict]) -> None:
     """Compact TSV for the server-side applier: article, name, category_id,
     stock_status_id, price, quantity. One line per draft; tabs/newlines stripped
     from the name so the row stays single-line."""
-    lines = ["article\tname\tcategory_id\tstock_status_id\tprice\tquantity"]
+    lines = ["article\tname\tmanufacturer_id\tcategory_id\tstock_status_id\tprice\tquantity"]
     for r in emit:
         name = " ".join((r["name"] or "").split())[:255]
         lines.append("\t".join([
-            r["article"], name, str(r["_cat"]), str(r["_ssid"]),
+            r["article"], name, str(r["_mid"]), str(r["_cat"]), str(r["_ssid"]),
             str(r["_price"]), str(r["_qty"]),
         ]))
     args.feed_out.parent.mkdir(parents=True, exist_ok=True)
     args.feed_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def write_sql(args: argparse.Namespace, emit: list[dict], brand: str) -> None:
+def write_sql(args: argparse.Namespace, emit: list[dict]) -> None:
     batch = args.batch or f"{args.supplier}_{__import__('datetime').date.today():%Y%m%d}"
     out = []
     out.append("-- NEW product drafts (status=0) for %s. Generated %s." % (
-        brand, __import__('datetime').datetime.now().isoformat(timespec="seconds")))
+        args.supplier, __import__('datetime').datetime.now().isoformat(timespec="seconds")))
     out.append("-- Review before applying. Rollback: see the DELETE block at the end.")
-    out.append("SET NAMES utf8mb4; SET @mid := (SELECT manufacturer_id FROM oc_manufacturer "
-               "WHERE name=%s LIMIT 1);" % sql_str(brand))
+    out.append("SET NAMES utf8mb4;")
     out.append("CREATE TABLE IF NOT EXISTS oc_product_new_drafts_log "
                "(product_id INT PRIMARY KEY, batch VARCHAR(64), created DATETIME);")
     for r in emit:
-        stock = _dec(r["stock_qty"]) or Decimal(0)
-        ssid = STOCK_IN if stock > 0 else STOCK_PREORDER
         name = (r["name"] or "")[:255]
         out.append(
             "INSERT INTO oc_product "
@@ -278,10 +295,10 @@ def write_sql(args: argparse.Namespace, emit: list[dict], brand: str) -> None:
             "manufacturer_id,shipping,price,points,tax_class_id,date_available,"
             "weight,weight_class_id,length,width,height,length_class_id,subtract,"
             "minimum,sort_order,status,viewed,date_added,date_modified,mfilter_tags,sale_price) "
-            "VALUES (%s,%s,'','','','','','',%s,%d,@mid,1,%s,0,%d,CURDATE(),"
+            "VALUES (%s,%s,'','','','','','',%s,%d,%s,1,%s,0,%d,CURDATE(),"
             "0,0,0,0,0,0,1,0,1000,%d,0,NOW(),NOW(),'',0);" % (
-                sql_str(name), sql_str(r["article"]), str(stock), ssid,
-                str(r["_price"]), TAX_CLASS_ID, DRAFT_STATUS))
+                sql_str(name), sql_str(r["article"]), str(r["_qty"]), r["_ssid"],
+                str(r["_mid"]), str(r["_price"]), TAX_CLASS_ID, DRAFT_STATUS))
         out.append("SET @pid := LAST_INSERT_ID();")
         out.append("INSERT INTO oc_product_description "
                    "(product_id,language_id,name,description,description2,attr,tag,"
