@@ -182,7 +182,10 @@ def load_ours(supplier: str) -> list[dict]:
         )
     for r in rows:
         isku = r["internal_sku"] or ""
-        r["article"] = isku.split(":", 1)[1] if ":" in isku else isku
+        art = isku.split(":", 1)[1] if ":" in isku else isku
+        # Jazzway articles carry a leading dot the site does not keep; strip it so
+        # the stored sku matches the site (and future price jobs that key on sku).
+        r["article"] = art.strip().lstrip(".")
     return rows
 
 
