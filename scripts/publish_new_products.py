@@ -77,6 +77,9 @@ SUPPLIER_CONFIG = {
     "arlight": {"fixed": "Arlight"},
     "maytoni": {"fixed": None, "aliases": {}},   # by brand; staging brand == site name
     "jazzway": {"fixed": "Jazzway"},
+    "crystal": {"fixed": "Led-Crystal"},
+    "salux": {"fixed": "Salux"},
+    "viasvet": {"fixed": "Виа Свет"},
 }
 
 
