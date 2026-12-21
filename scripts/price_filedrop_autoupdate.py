@@ -59,6 +59,16 @@ SUPPLIERS = {
         "name_headers":    ("Наименование", "Название", "Номенклатура"),
         "markup":          {"default": 1.0},
     },
+    "jazzway": {
+        # Jazzway's «Остатки для клиента» xlsx. Its articles carry a leading dot
+        # (.5032989) that the site sku drops, so strip_dot is required.
+        "manufacturers":   ("Jazzway", "ФАZA"),
+        "article_headers": ("Артикул",),
+        "price_headers":   ("Цена клиента",),
+        "name_headers":    ("Номенклатура",),
+        "markup":          {"default": 1.5},
+        "strip_dot":       True,
+    },
 }
 
 SITE_DIR  = os.environ.get("SITE_DIR", "/var/www/svetoyar/data/www/svetoyar.pro")
@@ -136,8 +146,11 @@ def read_items(cfg, inbox):
         sys.stderr.write("could not find article/price header in %s\n" % os.path.basename(path)); sys.exit(1)
     mk = cfg["markup"]; lenta_mk = mk.get("lenta"); lenta_sub = cfg.get("lenta_match", "")
     items, lenta_n = {}, 0
+    strip_dot = cfg.get("strip_dot", False)
     for r in rows[hidx + 1:]:
         art = _SUFFIX.sub("", clean(r[acol])) if acol < len(r) else ""
+        if strip_dot:
+            art = art.lstrip(".")
         p = num(r[pcol]) if pcol < len(r) else None
         if not (art and p): continue
         factor = mk["default"]

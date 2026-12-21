@@ -80,6 +80,11 @@ SUPPLIER_CONFIG = {
     "crystal": {"fixed": "Led-Crystal"},
     "salux": {"fixed": "Salux"},
     "viasvet": {"fixed": "Виа Свет"},
+    # Dekomo is a 270-brand distributor spanning the whole catalogue, so each
+    # product's own brand is the site manufacturer (like Maytoni). Most of those
+    # brands are not yet on the site; the client picks which SECTIONS to load
+    # (--sections, by the top slug of categories.path), not which brands.
+    "dekomo": {"fixed": None, "aliases": {}},
 }
 
 
@@ -88,6 +93,30 @@ def manufacturer_name(supplier: str, brand: str) -> str:
     if cfg.get("fixed"):
         return cfg["fixed"]
     return cfg.get("aliases", {}).get(brand, brand or "")
+
+
+def section_of(cat_path: str | None) -> str:
+    """Top-level section slug of a staging category path, e.g.
+    '/svetilniki/lyustry/' -> 'svetilniki'. Empty string when unknown."""
+    parts = [p for p in (cat_path or "").strip("/").split("/") if p]
+    return parts[0] if parts else ""
+
+
+def _brand_key(s: str | None) -> str:
+    """Normalise a brand for matching: lowercase, drop spaces/hyphens/underscores."""
+    return re.sub(r"[\s\-_]+", "", (s or "").lower())
+
+
+def brand_in(brand: str | None, wanted_keys: set[str]) -> bool:
+    """True when a product's brand belongs to one of the wanted manufacturers.
+    Matches sub-brands too: 'Maytoni Technical' -> 'Maytoni', 'ST-Luce' -> 'ST Luce'."""
+    b = _brand_key(brand)
+    if not b:
+        return False
+    for w in wanted_keys:
+        if b == w or b.startswith(w) or (len(b) >= 4 and w.startswith(b)):
+            return True
+    return False
 
 
 def parse_args() -> argparse.Namespace:
@@ -99,6 +128,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--feed-out", type=Path, help="Compact feed TSV for the server-side applier")
     p.add_argument("--limit", type=int, default=0, help="Cap the number of drafts emitted (0 = all)")
     p.add_argument("--batch", default="", help="Batch tag for the rollback log (default: <supplier>_<date>)")
+    p.add_argument("--sections", default="",
+                   help="Comma-separated top-level category slugs to include "
+                        "(e.g. svetilniki,lenta,lampy). Empty = all sections.")
+    p.add_argument("--brands", default="",
+                   help="Comma-separated manufacturer names to include. A product is "
+                        "kept when its brand matches one of these (case/space/hyphen-"
+                        "insensitive, incl. sub-brands like 'Maytoni Technical'). This "
+                        "is the agreed Dekomo rule: only the site's «Производители».")
     return p.parse_args()
 
 
@@ -200,6 +237,20 @@ def build(args: argparse.Namespace) -> int:
     ours = load_ours(args.supplier)
     print(f"Supplier {args.supplier}: {len(ours):,} staging products; "
           f"site index {len(site.by_sku):,} skus")
+
+    wanted = {s.strip() for s in args.sections.split(",") if s.strip()}
+    if wanted:
+        before = len(ours)
+        ours = [r for r in ours if section_of(r["cat_path"]) in wanted]
+        print(f"  --sections {','.join(sorted(wanted))}: kept {len(ours):,} of "
+              f"{before:,} (dropped {before - len(ours):,} out-of-section)")
+
+    brand_keys = {_brand_key(b) for b in args.brands.split(",") if b.strip()}
+    if brand_keys:
+        before = len(ours)
+        ours = [r for r in ours if brand_in(r["brand"], brand_keys)]
+        print(f"  --brands ({len(brand_keys)} names): kept {len(ours):,} of "
+              f"{before:,} (dropped {before - len(ours):,} off-brand)")
 
     # Classify + learn the staging-path -> site-category map from existing products.
     # Each product is scoped to its OWN manufacturer (a multi-brand supplier spans
