@@ -227,14 +227,14 @@ def upsert_product_batch(
         INSERT INTO supplier_products (
             supplier_id, import_run_id, supplier_sku, supplier_sku_raw,
             name, brand, manufacturer_code, description, supplier_category, supplier_category_path,
-            price, price_retail, price_old, stock_qty, is_available,
+            unit, price, price_retail, price_old, stock_qty, is_available,
             product_url, barcode, pricing_rule_id,
             attributes_json, images_json, raw_data_json, content_hash,
             is_new, is_changed, last_import_run_id, last_seen_at
         ) VALUES (
             %(supplier_id)s, %(import_run_id)s, %(supplier_sku)s, %(supplier_sku_raw)s,
             %(name)s, %(brand)s, %(manufacturer_code)s, %(description)s, %(supplier_category)s, %(supplier_category_path)s,
-            %(price)s, %(price_retail)s, %(price_old)s, %(stock_qty)s, %(is_available)s,
+            %(unit)s, %(price)s, %(price_retail)s, %(price_old)s, %(stock_qty)s, %(is_available)s,
             %(product_url)s, %(barcode)s, %(pricing_rule_id)s,
             %(attributes_json)s, %(images_json)s, %(raw_data_json)s, %(content_hash)s,
             %(is_new)s, %(is_changed)s, %(import_run_id)s, NOW()
@@ -251,6 +251,7 @@ def upsert_product_batch(
             description = COALESCE(NULLIF(VALUES(description), ''), description),
             supplier_category = VALUES(supplier_category),
             supplier_category_path = VALUES(supplier_category_path),
+            unit = VALUES(unit),
             price = VALUES(price),
             price_retail = VALUES(price_retail),
             price_old = VALUES(price_old),
@@ -307,6 +308,9 @@ def upsert_product_batch(
                 "description": item.get("description"),
                 "supplier_category": item.get("supplier_category"),
                 "supplier_category_path": item.get("supplier_category_path"),
+                # Fall back to штука so suppliers that never set a unit keep the
+                # column's old default instead of writing NULL.
+                "unit": item.get("unit") or "шт",
                 "price": item.get("price"),
                 "price_retail": item.get("price_retail"),
                 "price_old": item.get("price_old"),

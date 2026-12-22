@@ -118,6 +118,31 @@ def _build_attributes(
     return attrs
 
 
+# Units sold by the metre. The price sheet labels the LED-strip column
+# inconsistently ("Цена" in some sub-blocks, "Цена/м" in others) and even puts
+# "Цена/м" over the power-supply sheet by mistake, so the column cannot be
+# trusted. Decide by the section instead: the СВЕТОДИОДНЫЕ ЛЕНТЫ sheet is the
+# metre goods. A few sheets also carry an explicit "Ед. изм." column.
+_METRE_UNITS = {"м", "метр", "пог.м", "п.м", "пм", "мп", "м.п", "м.п."}
+
+
+def _unit_for_row(
+    sheet_name: str,
+    headers: dict[str, int],
+    values: list[Any],
+) -> str:
+    if sheet_name.strip().upper() == "СВЕТОДИОДНЫЕ ЛЕНТЫ":
+        return "м"
+    index = headers.get("Ед. изм.")
+    if index is not None and index < len(values):
+        raw = clean(values[index])
+        if raw and raw.strip().lower().replace(" ", "") in _METRE_UNITS:
+            return "м"
+    # Pieces and complete sets ("компл") both ship as штука: a 2 m profile sold
+    # "в комплекте" is one sellable unit, not a per-metre good.
+    return "шт"
+
+
 def normalize_row(
     *,
     sheet_name: str,
@@ -157,6 +182,7 @@ def normalize_row(
         "description": description,
         "supplier_category": sheet_name.strip(),
         "supplier_category_path": sheet_name.strip(),
+        "unit": _unit_for_row(sheet_name, headers, values),
         "price": parsed_price,
         "price_retail": parsed_price,
         "price_old": None,

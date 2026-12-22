@@ -196,17 +196,19 @@ def _create_product_from_supplier(conn: Connection, row: dict[str, Any]) -> int:
         _link_supplier_product(conn, product_id, row)
         return product_id
 
+    unit_val = row.get("unit") or "шт"
+    okei_val = _OKEI_CODES.get(unit_val)
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO products (
                 internal_sku, name, brand, description, status, moderation_required,
                 primary_supplier_id, price, price_old, price_retail, stock_qty,
-                is_available, barcode, category_id, content_hash
+                is_available, barcode, unit, okei_code, category_id, content_hash
             ) VALUES (
                 %s, %s, %s, %s, 'pending_moderation', 1,
                 %s, %s, %s, %s, %s,
-                COALESCE(%s, 0), %s,
+                COALESCE(%s, 0), %s, %s, %s,
                 -- the tree the supplier's section maps to, if it maps to one
                 (SELECT category_id FROM supplier_category_map
                   WHERE supplier_id = %s
@@ -228,6 +230,8 @@ def _create_product_from_supplier(conn: Connection, row: dict[str, Any]) -> int:
                 # Neither was carried over before: the catalogue had no barcode
                 # at all, and no category until one was assigned in a later pass.
                 row.get("barcode"),
+                unit_val,
+                okei_val,
                 row["supplier_id"],
                 row.get("supplier_category_path"),
                 row.get("supplier_category"),
@@ -240,6 +244,9 @@ def _create_product_from_supplier(conn: Connection, row: dict[str, Any]) -> int:
     _record_status(conn, product_id, None, "pending_moderation", "system", "Created from supplier import")
     return product_id
 
+
+# OKEI codes 1C expects for the units we publish. 796 = штука, 006 = метр.
+_OKEI_CODES = {"шт": "796", "м": "006", "компл": "839", "упак": "778", "кг": "166"}
 
 _JUNK_IMAGE = {"nan", "none", "null", "-", "0", "false"}
 
