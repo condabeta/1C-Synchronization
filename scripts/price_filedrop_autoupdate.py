@@ -39,10 +39,13 @@ SUPPLIERS = {
     "ledcrystal": {
         "manufacturers":   ("Led-Crystal",),
         "article_headers": ("Артикул", "Код", "Артикул товара", "Код товара"),
-        "price_headers":   ("Цена", "Цена, руб.", "Цена розничная", "РРЦ", "Розница"),
+        "price_headers":   ("Цена", "Цена/м", "Цена, руб.", "Цена розничная", "РРЦ", "Розница"),
         "name_headers":    ("Наименование", "Название", "Номенклатура", "Товар"),
         "markup":          {"default": 1.5, "lenta": 2.0},  # ленты ×2.0, rest ×1.5
-        "lenta_match":     "лент",   # substring (lowercased) in the name column => ленты
+        # LED Crystal ships 9 sheets, each with its own header row; ленты get ×2.0
+        # decided by SHEET NAME (not a name column, which most sheets lack).
+        "multi_sheet":     True,
+        "lenta_sheet":     "лент",   # substring (lowercased) in a sheet name => ленты
     },
     "salux": {
         "manufacturers":   ("Salux",),
@@ -75,6 +78,10 @@ SITE_DIR  = os.environ.get("SITE_DIR", "/var/www/svetoyar/data/www/svetoyar.pro"
 HERE      = os.path.dirname(os.path.abspath(__file__))
 MYSQL     = os.environ.get("MYSQL_BIN", "mysql")
 MAX_RATIO = 2.0
+# Price diffs this small (rubles) are just rounding noise (our round() vs the
+# site's), not a real price move - skip them so a re-run of an already-applied
+# file doesn't churn dozens of prices by ±1.
+ROUND_TOL = 2
 # Some vendors list an article twice with a "(1)"/"(2)" section marker; site sku is the
 # base article, so strip a trailing "(digits)".
 _SUFFIX = re.compile(r"\(\d+\)$")
@@ -94,14 +101,8 @@ def col_idx(ref):
     return n - 1
 
 
-def read_xlsx_rows(path):
-    z = zipfile.ZipFile(path)
-    shared = []
-    if "xl/sharedStrings.xml" in z.namelist():
-        for si in ET.fromstring(z.read("xl/sharedStrings.xml")):
-            shared.append("".join(t.text or "" for t in si.iter() if ln(t.tag) == "t"))
-    sheets = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml"))
-    root = ET.fromstring(z.read(sheets[0]))
+def _parse_ws(z, shared, part):
+    root = ET.fromstring(z.read(part))
     rows = []
     for row in root.iter():
         if ln(row.tag) != "row": continue
@@ -121,6 +122,41 @@ def read_xlsx_rows(path):
     return rows
 
 
+def _shared_strings(z):
+    shared = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        for si in ET.fromstring(z.read("xl/sharedStrings.xml")):
+            shared.append("".join(t.text or "" for t in si.iter() if ln(t.tag) == "t"))
+    return shared
+
+
+def read_xlsx_rows(path):
+    z = zipfile.ZipFile(path)
+    shared = _shared_strings(z)
+    sheets = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+    return _parse_ws(z, shared, sheets[0])
+
+
+def read_xlsx_sheets(path):
+    """[(sheet_name, rows)] for every worksheet, names mapped via workbook + rels
+    so a sheet's name is matched to its data correctly (order is not reliable)."""
+    z = zipfile.ZipFile(path)
+    shared = _shared_strings(z)
+    rels = {}
+    if "xl/_rels/workbook.xml.rels" in z.namelist():
+        for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+            rels[r.get("Id")] = r.get("Target")
+    out = []
+    for s in ET.fromstring(z.read("xl/workbook.xml")).iter():
+        if ln(s.tag) != "sheet": continue
+        rid = next((s.get(k) for k in s.keys() if k.endswith("}id")), None)
+        tgt = rels.get(rid, "")
+        part = ("xl/" + tgt.lstrip("/")) if tgt else ""
+        if part and part in z.namelist():
+            out.append((s.get("name") or "", _parse_ws(z, shared, part)))
+    return out
+
+
 def newest_xlsx(inbox):
     files = [f for f in glob.glob(os.path.join(inbox, "*.xlsx")) if not os.path.basename(f).startswith("~$")]
     if not files:
@@ -128,23 +164,81 @@ def newest_xlsx(inbox):
     return max(files, key=os.path.getmtime)
 
 
-def read_items(cfg, inbox):
-    """Return {article: marked_up_rounded_price}. Applies the supplier markup, and the
-    ленты multiplier when the config defines one and a name column is present."""
-    path = newest_xlsx(inbox)
-    rows = read_xlsx_rows(path)
-    hidx = acol = pcol = ncol = None
+def _find_header(rows, cfg):
+    """(header_row_index, article_col, price_col, name_col) or (None,...) if no
+    header with both an article and a price column is present on this sheet."""
+    # "H eader" lookup keys the cell text loosely (trim + collapse inner spaces).
+    def norm_h(v):
+        return re.sub(r"\s+", " ", clean(v)).strip()
+    ahs = [norm_h(h) for h in cfg["article_headers"]]
+    phs = [norm_h(h) for h in cfg["price_headers"]]
+    nhs = [norm_h(h) for h in cfg.get("name_headers", ())]
     for i, r in enumerate(rows):
-        vals = {clean(v): j for j, v in enumerate(r) if clean(v)}
-        acol_c = next((vals[h] for h in cfg["article_headers"] if h in vals), None)
-        if acol_c is not None:
-            hidx, acol = i, acol_c
-            pcol = next((vals[h] for h in cfg["price_headers"] if h in vals), None)
-            ncol = next((vals[h] for h in cfg.get("name_headers", ()) if h in vals), None)
-            break
-    if hidx is None or pcol is None:
+        vals = {norm_h(v): j for j, v in enumerate(r) if clean(v)}
+        acol = next((vals[h] for h in ahs if h in vals), None)
+        if acol is None:
+            continue
+        pcol = next((vals[h] for h in phs if h in vals), None)
+        if pcol is None:
+            continue
+        ncol = next((vals[h] for h in nhs if h in vals), None)
+        return i, acol, pcol, ncol
+    return None, None, None, None
+
+
+def _parse_sheet(rows, cfg, factor, items):
+    """Parse one sheet's rows into items{article: marked_up_price} at the given
+    markup factor. Returns count added. Skips a sheet with no usable header."""
+    hidx, acol, pcol, _ = _find_header(rows, cfg)
+    if hidx is None:
+        return 0
+    strip_dot = cfg.get("strip_dot", False)
+    n = 0
+    for r in rows[hidx + 1:]:
+        art = _SUFFIX.sub("", clean(r[acol])) if acol < len(r) else ""
+        if strip_dot:
+            art = art.lstrip(".")
+        p = num(r[pcol]) if pcol < len(r) else None
+        if not (art and p):
+            continue
+        items[art] = round(p * factor)
+        n += 1
+    return n
+
+
+def read_items(cfg, inbox):
+    """Return {article: marked_up_rounded_price}. Applies the supplier markup.
+
+    Multi-sheet suppliers (LED Crystal) are read sheet-by-sheet with the ленты
+    multiplier chosen by SHEET NAME; single-sheet suppliers keep the old path
+    (first sheet, ленты decided by a name column)."""
+    path = newest_xlsx(inbox)
+    mk = cfg["markup"]; lenta_mk = mk.get("lenta")
+
+    if cfg.get("multi_sheet"):
+        lenta_sheet = cfg.get("lenta_sheet", "").lower()
+        items = {}; parsed_sheets = []; skipped = []
+        for name, rows in read_xlsx_sheets(path):
+            factor = mk["default"]
+            if lenta_mk and lenta_sheet and lenta_sheet in (name or "").lower():
+                factor = lenta_mk
+            before = len(items)
+            added = _parse_sheet(rows, cfg, factor, items)
+            if added:
+                parsed_sheets.append("%s=%d@x%s" % ((name or "?").strip(), added, factor))
+            else:
+                skipped.append((name or "?").strip())
+        sys.stderr.write("parsed %s: %d items across %d sheets [%s]%s\n" % (
+            os.path.basename(path), len(items), len(parsed_sheets), "; ".join(parsed_sheets),
+            ("  (no header, skipped: %s)" % ", ".join(skipped)) if skipped else ""))
+        return items
+
+    # single-sheet path (jazzway, salux, viasvet): ленты by name column
+    rows = read_xlsx_rows(path)
+    hidx, acol, pcol, ncol = _find_header(rows, cfg)
+    if hidx is None:
         sys.stderr.write("could not find article/price header in %s\n" % os.path.basename(path)); sys.exit(1)
-    mk = cfg["markup"]; lenta_mk = mk.get("lenta"); lenta_sub = cfg.get("lenta_match", "")
+    lenta_sub = cfg.get("lenta_match", "")
     items, lenta_n = {}, 0
     strip_dot = cfg.get("strip_dot", False)
     for r in rows[hidx + 1:]:
@@ -217,7 +311,7 @@ def main():
     # Scope to this supplier's brand(s) only; match on sku within that brand.
     out = run_sql(host, user, pw, dbn, "SELECT product_id, sku, price FROM oc_product "
                   "WHERE manufacturer_id IN (%s) AND sku IN (%s);" % (in_mid, in_sql))
-    apply_rows, held = [], []
+    apply_rows, held, noise = [], [], 0
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) != 3 or parts[0] == "product_id": continue
@@ -225,23 +319,33 @@ def main():
         if sku not in items: continue
         new = items[sku]; cur_r = round(float(price))
         if cur_r == new: continue
+        if abs(new - cur_r) <= ROUND_TOL:   # rounding noise, not a real change
+            noise += 1; continue
         if cur_r == 0 or max(cur_r, new) / max(1, min(cur_r, new)) <= MAX_RATIO:
-            apply_rows.append((pid, new))
+            apply_rows.append((pid, sku, cur_r, new))
         else:
             held.append((sku, cur_r, new))
     bak = "oc_product_price_bak_" + supplier
     if not dry and apply_rows:
-        pids = ",".join(pid for pid, _ in apply_rows)
+        pids = ",".join(pid for pid, _, _, _ in apply_rows)
         sql = ["DROP TABLE IF EXISTS %s;" % bak,
                "CREATE TABLE %s AS SELECT product_id,price FROM oc_product WHERE product_id IN (%s);" % (bak, pids)]
-        sql += ["UPDATE oc_product SET price=%d WHERE product_id=%s;" % (new, pid) for pid, new in apply_rows]
+        sql += ["UPDATE oc_product SET price=%d WHERE product_id=%s;" % (new, pid) for pid, _, _, new in apply_rows]
         run_sql(host, user, pw, dbn, "\n".join(sql))
+    # Full preview of every proposed change (not just held) so a human can judge
+    # them before going live - written on both dry and real runs.
+    preview = os.path.join(HERE, "price_%s_changes.csv" % supplier)
+    open(preview, "w", encoding="utf-8").write(
+        "sku;current;new;ratio\n" + "".join(
+            "%s;%s;%s;%.2f\n" % (sku, cur, new, (max(cur, new) / max(1, min(cur, new))))
+            for _, sku, cur, new in apply_rows))
     if held:
         open(review, "w", encoding="utf-8").write("sku;current;new\n" + "".join("%s;%s;%s\n" % h for h in held))
-    msg = "[%s] %s%s items=%d applied=%d held=%d\n" % (
+    msg = "[%s] %s%s items=%d applied=%d held=%d skipped_rounding=%d\n" % (
         datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "DRY-RUN " if dry else "",
-        supplier, len(items), len(apply_rows), len(held))
+        supplier, len(items), len(apply_rows), len(held), noise)
     open(log, "a", encoding="utf-8").write(msg); sys.stdout.write(msg)
+    sys.stdout.write("  all proposed changes -> %s (%d)\n" % (preview, len(apply_rows)))
     if held: sys.stdout.write("  held big jumps -> %s (%d)\n" % (review, len(held)))
 
 
