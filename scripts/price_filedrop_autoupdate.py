@@ -304,6 +304,14 @@ def main():
 
     items = read_items(cfg, inbox)
     if not items: sys.stderr.write("no %s items parsed\n" % supplier); sys.exit(1)
+    # --only=PFX1,PFX2 : restrict to articles starting with one of these prefixes
+    # (for точечные, confirmed-only corrections - e.g. --only=LR10).
+    only = next((a[len("--only="):] for a in sys.argv if a.startswith("--only=")), "")
+    if only:
+        prefixes = tuple(p.strip().upper() for p in only.split(",") if p.strip())
+        items = {k: v for k, v in items.items() if k.upper().startswith(prefixes)}
+        sys.stderr.write("--only %s -> %d items\n" % (",".join(prefixes), len(items)))
+        if not items: sys.stderr.write("no items match --only\n"); sys.exit(1)
     host, user, pw, dbn = db_creds()
     ids = mfr_ids(host, user, pw, dbn, cfg["manufacturers"])
     in_mid = ",".join(ids)
