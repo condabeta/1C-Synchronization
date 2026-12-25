@@ -217,11 +217,13 @@ def read_items(cfg, inbox):
 
     if cfg.get("multi_sheet"):
         lenta_sheet = cfg.get("lenta_sheet", "").lower()
+        lenta_only = "--lenta-only" in sys.argv   # keep only the ленты sheet(s)
         items = {}; parsed_sheets = []; skipped = []
         for name, rows in read_xlsx_sheets(path):
-            factor = mk["default"]
-            if lenta_mk and lenta_sheet and lenta_sheet in (name or "").lower():
-                factor = lenta_mk
+            is_lenta = bool(lenta_mk and lenta_sheet and lenta_sheet in (name or "").lower())
+            if lenta_only and not is_lenta:
+                continue
+            factor = lenta_mk if is_lenta else mk["default"]
             before = len(items)
             added = _parse_sheet(rows, cfg, factor, items)
             if added:
@@ -295,6 +297,7 @@ def mfr_ids(host, user, pw, dbn, names):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     dry = "--dry-run" in sys.argv
+    lower_only = "--lower-only" in sys.argv   # only lower prices (fix overcharges); never raise
     if not args or args[0] not in SUPPLIERS:
         sys.stderr.write("usage: price_filedrop_autoupdate.py <%s> [--dry-run]\n" % "|".join(SUPPLIERS)); sys.exit(2)
     supplier = args[0]; cfg = SUPPLIERS[supplier]
@@ -329,6 +332,8 @@ def main():
         if cur_r == new: continue
         if abs(new - cur_r) <= ROUND_TOL:   # rounding noise, not a real change
             noise += 1; continue
+        if lower_only and new > cur_r:      # a raise => likely clearance, keep site price
+            continue
         if cur_r == 0 or max(cur_r, new) / max(1, min(cur_r, new)) <= MAX_RATIO:
             apply_rows.append((pid, sku, cur_r, new))
         else:
